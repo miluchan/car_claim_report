@@ -5,6 +5,13 @@ import { createClient } from "@supabase/supabase-js";
 const SUPABASE_URL = "https://smrywtpsfrybqslypttj.supabase.co";
 const SUPABASE_KEY = "sb_publishable_X_T4spfQy204iLHFgjd7NA_d4yQ-3Bz";
 const supabaseClient = createClient(SUPABASE_URL, SUPABASE_KEY);
+// 結案：寫入住火系統理賠帳款檔（Edge Function close-claim），寫入成功才算結案
+const CLOSE_CLAIM_URL = SUPABASE_URL + "/functions/v1/close-claim";
+// 產險系統功能選單（「結束」）
+const MENU_URL = "https://fire-eq-quote-sigma.vercel.app/menu";
+// 金額欄位：兩個都空白 → ""；否則加總
+const sumAmount = (a, b) => (a === "" && b === "" ? "" : String((parseFloat(a) || 0) + (parseFloat(b) || 0)));
+const amountStr = (v) => (v != null ? String(v) : "");
 
 const REQUIRED_DOC_OPTIONS = ["行照", "駕照", "理賠申請書", "和解書", "估價單", "診斷證明", "醫療費用單據"];
 
@@ -72,8 +79,13 @@ export default function App() {
     setPoliceUnit(row.police_unit || "");
     setComplexityTier(row.complexity_tier || null);
     setComplexityOverridden(!!row.complexity_overridden);
-    setEstimatedClaimAmount(row.estimated_claim_amount != null ? String(row.estimated_claim_amount) : "");
-    setFinalSettlementAmount(row.final_settlement_amount != null ? String(row.final_settlement_amount) : "");
+    // 預估／決算金額拆強制險、任意險（舊案件只有合計者歸任意險）
+    const splitEst = row.estimated_compulsory_amount != null || row.estimated_voluntary_amount != null;
+    setEstimatedCompulsory(amountStr(row.estimated_compulsory_amount));
+    setEstimatedVoluntary(splitEst ? amountStr(row.estimated_voluntary_amount) : amountStr(row.estimated_claim_amount));
+    const splitFin = row.final_compulsory_amount != null || row.final_voluntary_amount != null;
+    setFinalCompulsory(amountStr(row.final_compulsory_amount));
+    setFinalVoluntary(splitFin ? amountStr(row.final_voluntary_amount) : amountStr(row.final_settlement_amount));
     setCaseClosed(!!row.case_closed);
     setPaymentCompleted(!!row.payment_completed);
 
@@ -986,9 +998,14 @@ export default function App() {
     requiredDocSelection.length > 0 && requiredDocSelection.every((n) => requiredDocChecks[n]);
 
   // 預估理賠金額（修車估價相關欄位你說之後再補，這裡先放一個數字欄位供分流規則使用）
-  const [estimatedClaimAmount, setEstimatedClaimAmount] = useState("");
-  // 決算金額：跟預估金額分開，是真正決定結案時的金額
-  const [finalSettlementAmount, setFinalSettlementAmount] = useState("");
+  // 預估／決算金額都拆成強制險、任意險兩個金額；合計供分流規則與畫面顯示使用
+  const [estimatedCompulsory, setEstimatedCompulsory] = useState("");
+  const [estimatedVoluntary, setEstimatedVoluntary] = useState("");
+  // 決算金額：跟預估金額分開，是真正決定結案時的金額（結案時依強制／任意寫入理賠帳款檔明細）
+  const [finalCompulsory, setFinalCompulsory] = useState("");
+  const [finalVoluntary, setFinalVoluntary] = useState("");
+  const estimatedClaimAmount = sumAmount(estimatedCompulsory, estimatedVoluntary);
+  const finalSettlementAmount = sumAmount(finalCompulsory, finalVoluntary);
 
   // ================================================================
   // 案件處理進度／結案流程
@@ -1036,8 +1053,10 @@ export default function App() {
     setRepairDocuments([]);
     setRequiredDocSelection([]);
     setRequiredDocChecks({});
-    setEstimatedClaimAmount("");
-    setFinalSettlementAmount("");
+    setEstimatedCompulsory("");
+    setEstimatedVoluntary("");
+    setFinalCompulsory("");
+    setFinalVoluntary("");
     setComplexityTier(null);
     setComplexityOverridden(false);
     setCaseClosed(false);
@@ -1053,37 +1072,53 @@ export default function App() {
     resetClaimFieldsKeepPlate();
   };
 
+  const [closingCase, setClosingCase] = useState(false);
   const handleCloseCase = async () => {
     if (!claimId) {
       alert("⚠️ 請先儲存立案資料，才能進行結案。");
       return;
     }
-    // 1. 一定要有決算金額才能結案
-    if (finalSettlementAmount === "" || isNaN(parseFloat(finalSettlementAmount))) {
-      alert("⚠️ 請先填寫決算金額，才能結案。");
+    // 1. 一定要有決算金額（強制險＋任意險至少一項）才能結案
+    const fc = finalCompulsory === "" ? 0 : parseFloat(finalCompulsory);
+    const fv = finalVoluntary === "" ? 0 : parseFloat(finalVoluntary);
+    if (isNaN(fc) || isNaN(fv) || fc < 0 || fv < 0 || fc + fv <= 0) {
+      alert("⚠️ 請先填寫決算金額（強制險、任意險至少一項，金額不可為負），才能結案。");
       return;
     }
     // 確認不代表結案：這裡是真正決定結案前的最後一道確認
-    const confirmed = window.confirm("是否確定結案？結案後畫面將會清空，代表本案已完成決案。");
+    const confirmed = window.confirm(
+      `是否確定結案？\n強制險 NT$ ${fc.toLocaleString()}、任意險 NT$ ${fv.toLocaleString()}，合計 NT$ ${(fc + fv).toLocaleString()}\n結案後寫入理賠帳款檔，畫面將會清空，代表本案已完成決案。`
+    );
     if (!confirmed) return; // N：不做任何事，停留在目前畫面繼續處理
 
+    setClosingCase(true);
     try {
+      // 2. 先存決算金額（Edge Function 以資料庫金額為準）
       const { error } = await supabaseClient
         .from("claims")
-        .update({
-          case_closed: true,
-          final_settlement_amount: parseFloat(finalSettlementAmount) || null,
-          closed_at: new Date().toISOString(),
-        })
+        .update({ final_compulsory_amount: fc, final_voluntary_amount: fv, final_settlement_amount: fc + fv })
         .eq("id", claimId);
       if (error) {
         alert("⚠️ 結案失敗：" + error.message);
         return;
       }
-      alert("✅ 案件已結案！立案編號：" + claimNo);
+      // 3. 寫入理賠帳款檔，成功後才標記已結案
+      const res = await fetch(CLOSE_CLAIM_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ claimId }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (!res.ok || !out.ok) {
+        alert("⚠️ 結案失敗：" + (out.error || "HTTP " + res.status) + "\n案件尚未結案，請稍後再按一次「結案」。");
+        return;
+      }
+      alert(`✅ 案件已結案！\n立案編號：${claimNo}\n賠款號碼：${out.iclose}`);
       resetClaimForm(); // Y：清空畫面，代表已決案
     } catch (e) {
-      alert("⚠️ 結案過程發生未預期錯誤。");
+      alert("⚠️ 結案過程發生未預期錯誤：" + e.message);
+    } finally {
+      setClosingCase(false);
     }
   };
 
@@ -1227,6 +1262,10 @@ export default function App() {
         complexity_overridden: complexityOverridden,
         required_documents: requiredDocSelection.map((n) => ({ name: n, checked: !!requiredDocChecks[n] })),
         estimated_claim_amount: parseFloat(estimatedClaimAmount) || null,
+        estimated_compulsory_amount: estimatedCompulsory === "" ? null : parseFloat(estimatedCompulsory) || 0,
+        estimated_voluntary_amount: estimatedVoluntary === "" ? null : parseFloat(estimatedVoluntary) || 0,
+        final_compulsory_amount: finalCompulsory === "" ? null : parseFloat(finalCompulsory) || 0,
+        final_voluntary_amount: finalVoluntary === "" ? null : parseFloat(finalVoluntary) || 0,
       };
 
       let data, error;
@@ -1567,6 +1606,12 @@ export default function App() {
       <h4 className="fw-bold text-center text-primary border-bottom pb-2 mb-4">
         🚨 汽車險理賠系統（事故報案處理）
       </h4>
+      <div className="d-flex justify-content-end mb-2">
+        {/* 結束 → 回產險系統功能選單 */}
+        <button type="button" className="btn btn-sm btn-outline-secondary" onClick={() => { window.location.href = MENU_URL; }}>
+          結束
+        </button>
+      </div>
 
       {/* ==================== 主畫面：車號查詢區 ==================== */}
       <div className="row g-2 align-items-end bg-light border rounded p-3 mb-4">
@@ -2029,30 +2074,38 @@ export default function App() {
 
       <div className="row g-3 mb-2 align-items-end">
         <div className="col-md-4">
-          預估理賠金額（元）
-          <input
-            type="number"
-            className="form-control bg-white"
-            value={estimatedClaimAmount}
-            onChange={(e) => setEstimatedClaimAmount(e.target.value)}
-            placeholder="供案件分流規則使用"
-          />
+          <div className="small fw-bold mb-1">預估理賠金額（元）</div>
+          <div className="input-group mb-1">
+            <span className="input-group-text" style={{ minWidth: 72 }}>強制險</span>
+            <input type="number" min="0" className="form-control bg-white" value={estimatedCompulsory}
+              onChange={(e) => setEstimatedCompulsory(e.target.value)} placeholder="0" />
+          </div>
+          <div className="input-group">
+            <span className="input-group-text" style={{ minWidth: 72 }}>任意險</span>
+            <input type="number" min="0" className="form-control bg-white" value={estimatedVoluntary}
+              onChange={(e) => setEstimatedVoluntary(e.target.value)} placeholder="0" />
+          </div>
+          <div className="small text-muted mt-1">合計：{estimatedClaimAmount === "" ? "－" : "NT$ " + Number(estimatedClaimAmount).toLocaleString()}（供案件分流規則使用）</div>
         </div>
         <div className="col-md-4">
-          決算金額（元）
-          <input
-            type="number"
-            className="form-control bg-white"
-            value={finalSettlementAmount}
-            onChange={(e) => setFinalSettlementAmount(e.target.value)}
-            placeholder="結案時的正式金額"
-          />
+          <div className="small fw-bold mb-1">決算金額（元）</div>
+          <div className="input-group mb-1">
+            <span className="input-group-text" style={{ minWidth: 72 }}>強制險</span>
+            <input type="number" min="0" className="form-control bg-white" value={finalCompulsory}
+              onChange={(e) => setFinalCompulsory(e.target.value)} placeholder="0" />
+          </div>
+          <div className="input-group">
+            <span className="input-group-text" style={{ minWidth: 72 }}>任意險</span>
+            <input type="number" min="0" className="form-control bg-white" value={finalVoluntary}
+              onChange={(e) => setFinalVoluntary(e.target.value)} placeholder="0" />
+          </div>
+          <div className="small text-muted mt-1">合計：{finalSettlementAmount === "" ? "－" : "NT$ " + Number(finalSettlementAmount).toLocaleString()}（結案時的正式金額）</div>
         </div>
         <div className="col-md-4">
-          <button type="button" className="btn btn-danger w-100 fw-bold" onClick={handleCloseCase}>
-            結案
+          <button type="button" className="btn btn-danger w-100 fw-bold" onClick={handleCloseCase} disabled={closingCase}>
+            {closingCase ? "結案中…" : "結案"}
           </button>
-          <div className="small text-muted mt-1">※ 預估／決算金額本身不代表結案，需按此鈕再次確認</div>
+          <div className="small text-muted mt-1">※ 預估／決算金額本身不代表結案，需按此鈕再次確認；結案時寫入理賠帳款檔</div>
         </div>
       </div>
 
@@ -2560,7 +2613,8 @@ export default function App() {
                       {accidentTime || "時間未填"}，甲方所駕 {plateNo || "車號未填"} 號車，在 {accidentLocation || "地點未填"} 發生車禍。
                     </div>
                     <div className="fw-bold mt-2">和解條件</div>
-                    <div>和解金額：NT$ {estimatedClaimAmount ? Number(estimatedClaimAmount).toLocaleString() : "未填"}</div>
+                    <div>和解金額：NT$ {estimatedClaimAmount ? Number(estimatedClaimAmount).toLocaleString() : "未填"}
+                      {estimatedClaimAmount ? `（強制險 ${Number(estimatedCompulsory || 0).toLocaleString()}、任意險 ${Number(estimatedVoluntary || 0).toLocaleString()}）` : ""}</div>
                     <div className="text-muted mt-2" style={{ fontSize: "0.75rem" }}>
                       本和解金額是否含強制汽車責任保險給付金額，請於正式文件中確認勾選。
                     </div>
